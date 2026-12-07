@@ -86,6 +86,7 @@ impl Capture {
             captures: Default::default(),
             conn,
             event_tx,
+            passed_on: None,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
@@ -170,6 +171,8 @@ struct CaptureTask {
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
+    /// (client the capture reports events for, client the cursor was passed on to)
+    passed_on: Option<(CaptureHandle, CaptureHandle)>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
@@ -292,6 +295,12 @@ impl CaptureTask {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
                         }
+                        // without a visible display the cursor must not come back here
+                        ProtoEvent::Leave(_)
+                            if self.active_client == Some(handle) && !capture.has_visible_display() =>
+                        {
+                            self.pass_on(capture, handle).await;
+                        }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
                             log::info!("releasing capture: left remote client device region");
@@ -320,6 +329,10 @@ impl CaptureTask {
                         }
                         self.remove_capture(h);
                         capture.destroy(h).await?;
+                        // the capture the cursor was passed on from is gone
+                        if self.passed_on.is_some_and(|(from, _)| from == h) {
+                            self.release_capture(capture).await?;
+                        }
                     }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
@@ -362,6 +375,15 @@ impl CaptureTask {
             return Ok(());
         }
 
+        // after passing the cursor on, the capture still reports events for the first client
+        if event == CaptureEvent::Begin {
+            self.passed_on = None;
+        }
+        let handle = match self.passed_on {
+            Some((from, to)) if handle == from => to,
+            _ => handle,
+        };
+
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             self.state = State::WaitingForAck;
@@ -394,7 +416,55 @@ impl CaptureTask {
         Ok(())
     }
 
+    /// Pass the cursor on to the client opposite `handle`, as if it crossed this
+    /// device. Without one, keep it on `handle`, whose edge then acts as a wall.
+    async fn pass_on(&mut self, capture: &mut InputCapture, handle: CaptureHandle) {
+        const DUR: Duration = Duration::from_secs(1);
+        let pos = self.get_pos(handle).opposite();
+        let Some(next) = self
+            .captures
+            .iter()
+            .find(|&&(_, p, t)| p == pos && t == CaptureType::Default)
+            .map(|&(h, ..)| h)
+        else {
+            debounce!(
+                PREV_LEAVE_LOG,
+                DUR,
+                log::info!("keeping capture: no visible display and no client at {pos}")
+            );
+            return;
+        };
+        let enter = ProtoEvent::Enter(to_proto_pos(pos.opposite()));
+        if let Err(e) = self.conn.send(enter, next).await {
+            debounce!(
+                PREV_LEAVE_LOG,
+                DUR,
+                log::warn!(
+                    "keeping capture: no visible display and client {next} unavailable: {e}"
+                )
+            );
+            return;
+        }
+        log::info!(
+            "no visible display: passing the cursor on from client {handle} to client {next}"
+        );
+        let from = self.passed_on.map_or(handle, |(from, _)| from);
+        self.leave_active_client(capture).await;
+        self.passed_on = (from != next).then_some((from, next));
+        self.state = State::WaitingForAck;
+        self.active_client = Some(next);
+        self.event_tx
+            .send(ICaptureEvent::ClientEntered(next))
+            .expect("channel closed");
+    }
+
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.passed_on = None;
+        self.leave_active_client(capture).await;
+        capture.release().await
+    }
+
+    async fn leave_active_client(&mut self, capture: &mut InputCapture) {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -444,12 +514,12 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        capture.release().await
     }
 }
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PREV_LEAVE_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
