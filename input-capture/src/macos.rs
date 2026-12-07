@@ -795,6 +795,25 @@ impl Capture for MacOSInputCapture {
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
     }
+
+    fn has_visible_display(&self) -> bool {
+        match CGDisplay::active_displays() {
+            // only the stand-in counts as "no visible display", not an empty list
+            Ok(ids) => ids.is_empty() || ids.into_iter().any(|id| !is_stand_in(CGDisplay::new(id))),
+            Err(e) => {
+                log::warn!("failed to list active displays: {e}");
+                true
+            }
+        }
+    }
+}
+
+/// With every real display off, macOS keeps a virtual stand-in display
+/// active (vendor "unkn", model "virt", 1920x1080). Unlike a real display,
+/// it has neither a display mode nor a physical size.
+fn is_stand_in(display: CGDisplay) -> bool {
+    let size = display.screen_size();
+    display.display_mode().is_none() && size.width <= 0.0 && size.height <= 0.0
 }
 
 impl Stream for MacOSInputCapture {

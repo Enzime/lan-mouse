@@ -189,6 +189,11 @@ impl InputCapture {
         self.capture.terminate().await
     }
 
+    /// whether a display the user can see is active
+    pub fn has_visible_display(&self) -> bool {
+        self.capture.has_visible_display()
+    }
+
     /// creates a new [`InputCapture`]
     pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
         let capture = create(backend).await?;
@@ -289,6 +294,11 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
+
+    /// whether a display the user can see is active
+    fn has_visible_display(&self) -> bool {
+        true
+    }
 }
 
 async fn create_backend(
