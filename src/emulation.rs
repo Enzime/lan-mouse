@@ -191,7 +191,14 @@ impl ListenTask {
                     }
                     None => break
                 }}
-                event = self.emulation_proxy.event() => {
+                (event, changed) = self.emulation_proxy.event() => {
+                    if changed {
+                        // tell peers right away instead of on their next ping
+                        let active = self.emulation_proxy.emulation_active.get();
+                        for &addr in last_response.keys() {
+                            self.listener.reply(addr, ProtoEvent::Pong(active)).await;
+                        }
+                    }
                     self.event_tx.send(event).expect("channel closed");
                 }
                 request = self.request_rx.recv() => match request.expect("channel closed") {
@@ -266,15 +273,15 @@ impl EmulationProxy {
         }
     }
 
-    async fn event(&mut self) -> EmulationEvent {
+    /// returns the next event and whether it changed `emulation_active`
+    async fn event(&mut self) -> (EmulationEvent, bool) {
         let event = self.event_rx.recv().await.expect("channel closed");
-        if let EmulationEvent::EmulationEnabled = event {
-            self.emulation_active.replace(true);
-        }
-        if let EmulationEvent::EmulationDisabled = event {
-            self.emulation_active.replace(false);
-        }
-        event
+        let changed = match event {
+            EmulationEvent::EmulationEnabled => !self.emulation_active.replace(true),
+            EmulationEvent::EmulationDisabled => self.emulation_active.replace(false),
+            _ => false,
+        };
+        (event, changed)
     }
 
     fn consume(&self, event: Event, addr: SocketAddr) {
