@@ -34,6 +34,10 @@ use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 
 use super::EmulationHandle;
 use super::error::WaylandBindError;
+use outputs::Outputs;
+use std::task::{Context, Poll};
+
+mod outputs;
 
 struct State {
     keymap: Option<(u32, OwnedFd, u32)>,
@@ -50,6 +54,8 @@ struct State {
 pub(crate) struct WlrootsEmulation {
     last_flush_failed: bool,
     state: State,
+    /// `None` without wlr-output-management
+    outputs: Option<Outputs>,
     queue: EventQueue<State>,
 }
 
@@ -69,10 +75,12 @@ impl WlrootsEmulation {
         let vkm: VkManager = globals
             .bind(&qh, 1..=1, ())
             .map_err(|e| WaylandBindError::new(e, "virtual-keyboard-unstable-v1"))?;
+        let outputs = Outputs::new(&conn, &globals)?;
 
         let input_for_client: HashMap<EmulationHandle, VirtualInput> = HashMap::new();
 
         let mut emulate = WlrootsEmulation {
+            outputs,
             last_flush_failed: false,
             state: State {
                 keymap: None,
@@ -183,6 +191,15 @@ impl Emulation for WlrootsEmulation {
     async fn terminate(&mut self) {
         /* nothing to do */
     }
+
+    fn poll_active(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, EmulationError>> {
+        match self.outputs.as_mut() {
+            Some(outputs) => {
+                outputs.poll_active(cx, || self.queue.dispatch_pending(&mut self.state))
+            }
+            None => Poll::Pending,
+        }
+    }
 }
 
 struct VirtualInput {
@@ -284,8 +301,11 @@ impl Dispatch<WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // keymap events are dispatched after startup too: keep the one chosen at startup
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
-            state.keymap = Some((u32::from(format), fd, size));
+            if state.keymap.is_none() {
+                state.keymap = Some((u32::from(format), fd, size));
+            }
         }
     }
 }

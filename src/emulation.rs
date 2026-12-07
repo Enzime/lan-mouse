@@ -405,6 +405,18 @@ impl EmulationTask {
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable => continue,
                 },
+                active = emulation.active_changed() => {
+                    let event = if active? {
+                        EmulationEvent::EmulationEnabled
+                    } else {
+                        // key releases are dropped while disabled, so release held keys now
+                        for &handle in self.handles.values() {
+                            emulation.release_keys(handle).await?;
+                        }
+                        EmulationEvent::EmulationDisabled
+                    };
+                    self.event_tx.send(event).expect("channel closed");
+                }
             }
         }
     }

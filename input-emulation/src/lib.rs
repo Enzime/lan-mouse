@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    task::{Context, Poll},
 };
 
 use input_event::{Event, KeyboardEvent};
@@ -210,6 +211,12 @@ impl InputEmulation {
             .is_some_and(|p| !p.is_empty())
     }
 
+    /// Waits until the backend becomes able (`true`) or unable (`false`) to emulate input,
+    /// e.g. wlroots while there are no outputs. Cancel safe.
+    pub async fn active_changed(&mut self) -> Result<bool, EmulationError> {
+        std::future::poll_fn(|cx| self.emulation.poll_active(cx)).await
+    }
+
     /// update the pressed_keys for the given handle
     /// returns whether the event should be processed
     fn update_pressed_keys(&mut self, handle: EmulationHandle, key: u32, state: u8) -> bool {
@@ -237,4 +244,8 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+    /// see [`InputEmulation::active_changed`]; backends that are always active never resolve
+    fn poll_active(&mut self, _cx: &mut Context<'_>) -> Poll<Result<bool, EmulationError>> {
+        Poll::Pending
+    }
 }
