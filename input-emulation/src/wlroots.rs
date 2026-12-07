@@ -4,12 +4,15 @@ use super::{Emulation, error::WlrootsEmulationCreationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wayland_client::WEnum;
 use wayland_client::backend::WaylandError;
+use xkbcommon::xkb;
 
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
@@ -85,14 +88,84 @@ impl WlrootsEmulation {
             },
             queue,
         };
-        while emulate.state.keymap.is_none() {
-            emulate.queue.blocking_dispatch(&mut emulate.state)?;
-        }
+        // the seat's capabilities, then the keymap of its current keyboard if there is one
+        emulate.queue.roundtrip(&mut emulate.state)?;
+        emulate.queue.roundtrip(&mut emulate.state)?;
+        // that keymap belongs to whichever keyboard was used last: it can be missing
+        // (`no_keymap`) or a client's minimal one (e.g. wtype's)
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = match emulate.state.keymap.take() {
+            Some(keymap) if maps_basic_keys(&context, &keymap) => keymap,
+            _ => {
+                log::info!("seat keymap is missing or incomplete, using the default keymap");
+                default_keymap(&context)?
+            }
+        };
+        emulate.state.keymap = Some(keymap);
         // let fd = unsafe { &File::from_raw_fd(emulate.state.keymap.unwrap().1.as_raw_fd()) };
         // let mmap = unsafe { MmapOptions::new().map_copy(fd).unwrap() };
         // log::debug!("{:?}", &mmap[..100]);
         Ok(emulate)
     }
+}
+
+/// evdev codes of the digits, letters and space
+const BASIC_KEYS: [u32; 37] = [
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // 1 - 0
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, // q - p
+    30, 31, 32, 33, 34, 35, 36, 37, 38, // a - l
+    44, 45, 46, 47, 48, 49, 50, // z - m
+    57, // space
+];
+
+/// whether an XKB keymap maps the digits, letters and space
+fn maps_basic_keys(context: &xkb::Context, (format, fd, size): &(u32, OwnedFd, u32)) -> bool {
+    if *format != u32::from(wl_keyboard::KeymapFormat::XkbV1) {
+        return false;
+    }
+    let mut text = vec![0; *size as usize];
+    if let Err(e) = fd
+        .try_clone()
+        .and_then(|fd| File::from(fd).read_exact_at(&mut text, 0))
+    {
+        log::warn!("failed to read the seat keymap: {e}");
+        return false;
+    }
+    let text = String::from_utf8_lossy(&text);
+    let Some(keymap) = xkb::Keymap::new_from_string(
+        context,
+        text.trim_end_matches('\0').to_owned(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    ) else {
+        return false;
+    };
+    // xkb keycodes are evdev codes + 8
+    BASIC_KEYS.iter().all(|&key| {
+        !keymap
+            .key_get_syms_by_level((key + 8).into(), 0, 0)
+            .is_empty()
+    })
+}
+
+/// keymap from the `XKB_DEFAULT_*` environment variables, else libxkbcommon's defaults (us)
+fn default_keymap(
+    context: &xkb::Context,
+) -> Result<(u32, OwnedFd, u32), WlrootsEmulationCreationError> {
+    let keymap =
+        xkb::Keymap::new_from_names(context, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .ok_or(WlrootsEmulationCreationError::Keymap)?;
+    let mut text = keymap
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        .into_bytes();
+    text.push(0);
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&text)?;
+    Ok((
+        wl_keyboard::KeymapFormat::XkbV1.into(),
+        file.into(),
+        text.len() as u32,
+    ))
 }
 
 impl State {

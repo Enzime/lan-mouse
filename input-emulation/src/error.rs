@@ -99,6 +99,8 @@ pub enum WlrootsEmulationCreationError {
     Dispatch(#[from] DispatchError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("failed to compile the default keymap")]
+    Keymap,
 }
 
 #[cfg(wlroots)]
